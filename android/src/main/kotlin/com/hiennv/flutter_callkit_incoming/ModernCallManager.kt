@@ -14,7 +14,7 @@ import android.telecom.CallEventCallback
 import android.telecom.CallException
 import android.telecom.DisconnectCause
 import android.telecom.TelecomManager
-import android.telecom.VideoProfile
+import android.util.Log
 import java.util.concurrent.Executor
 import java.util.function.Consumer
 
@@ -291,8 +291,13 @@ internal object ModernCallManager {
             val target = wanted.firstNotNullOfOrNull { type -> available.firstOrNull { it.endpointType == type } }
                 ?: return false
             val activeControl = control ?: return false
-            activeControl.requestCallEndpointChange(target, directExecutor, unitOutcome)
-            return true
+            return try {
+                activeControl.requestCallEndpointChange(target, directExecutor, unitOutcome)
+                true
+            } catch (error: Exception) {
+                Log.w(TAG, "CallControl speaker route refused: ${error.javaClass.name}")
+                false
+            }
         }
 
         override fun onCallEndpointChanged(endpoint: CallEndpoint) = Unit
@@ -307,13 +312,22 @@ internal object ModernCallManager {
             control?.disconnect(DisconnectCause(cause), directExecutor, unitOutcome)
         }
 
+        // Telecom only mirrors the call; the app owns it. A refusal here must
+        // not escape, or the receiver drops the Accept, Decline or End before
+        // the app hears of it.
         private fun applyToControl(action: String) {
-            when (action) {
-                CallkitConstants.ACTION_CALL_ACCEPT -> control?.answer(VideoProfile.STATE_AUDIO_ONLY, directExecutor, unitOutcome)
-                CallkitConstants.ACTION_CALL_CONNECTED -> if (activation.sipConnected()) setTelecomActive()
-                CallkitConstants.ACTION_CALL_DECLINE -> disconnect(DisconnectCause.REJECTED)
-                CallkitConstants.ACTION_CALL_TIMEOUT -> disconnect(DisconnectCause.MISSED)
-                CallkitConstants.ACTION_CALL_ENDED -> disconnect(DisconnectCause.LOCAL)
+            try {
+                when (action) {
+                    // CallControl takes a CallAttributes call type, not a
+                    // VideoProfile state: STATE_AUDIO_ONLY (0) throws.
+                    CallkitConstants.ACTION_CALL_ACCEPT -> control?.answer(CallAttributes.AUDIO_CALL, directExecutor, unitOutcome)
+                    CallkitConstants.ACTION_CALL_CONNECTED -> if (activation.sipConnected()) setTelecomActive()
+                    CallkitConstants.ACTION_CALL_DECLINE -> disconnect(DisconnectCause.REJECTED)
+                    CallkitConstants.ACTION_CALL_TIMEOUT -> disconnect(DisconnectCause.MISSED)
+                    CallkitConstants.ACTION_CALL_ENDED -> disconnect(DisconnectCause.LOCAL)
+                }
+            } catch (error: Exception) {
+                Log.w(TAG, "CallControl refused $action: ${error.javaClass.name}")
             }
         }
 
@@ -323,13 +337,21 @@ internal object ModernCallManager {
                 activation.complete(false)
                 return
             }
-            activeControl.setActive(
-                directExecutor,
-                object : OutcomeReceiver<Void, CallException> {
-                    override fun onResult(result: Void?) = activation.complete(true)
-                    override fun onError(error: CallException) = activation.complete(false)
-                },
-            )
+            try {
+                activeControl.setActive(
+                    directExecutor,
+                    object : OutcomeReceiver<Void, CallException> {
+                        override fun onResult(result: Void?) = activation.complete(true)
+                        override fun onError(error: CallException) {
+                            Log.w(TAG, "CallControl setActive failed: code=${error.code}")
+                            activation.complete(false)
+                        }
+                    },
+                )
+            } catch (error: Exception) {
+                Log.w(TAG, "CallControl setActive refused: ${error.javaClass.name}")
+                activation.complete(false)
+            }
         }
 
         private fun eventKey(action: String): String = when (action) {
@@ -342,8 +364,11 @@ internal object ModernCallManager {
 
     private val unitOutcome = object : OutcomeReceiver<Void, CallException> {
         override fun onResult(result: Void?) = Unit
-        override fun onError(error: CallException) = Unit
+        override fun onError(error: CallException) {
+            Log.w(TAG, "CallControl request failed: code=${error.code}")
+        }
     }
 
+    private const val TAG = "ModernCallManager"
     private const val TERMINAL = "terminal"
 }
