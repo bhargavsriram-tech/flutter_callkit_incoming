@@ -21,6 +21,18 @@ internal fun supportsSelfManagedCallHistory(sdkInt: Int): Boolean = sdkInt >= 28
 internal fun selfManagedCallLogExtra(sdkInt: Int, transactional: Boolean, enabled: Boolean): Boolean? =
     if (transactional || !supportsSelfManagedCallHistory(sdkInt)) null else enabled
 
+/**
+ * Class name in the PhoneAccountHandle. Telecom rejects a transactional
+ * account whose handle names a ConnectionService (#419), so that path names
+ * the package instead, as androidx.core.telecom does. The class need not
+ * exist: Telecom never binds it.
+ */
+internal fun phoneAccountClassName(
+    packageName: String,
+    connectionServiceClass: String,
+    transactional: Boolean,
+): String = if (transactional) packageName else connectionServiceClass
+
 /** False where the setting cannot change anything, so an app can hide it. */
 internal fun systemCallLogSupported(sdkInt: Int, transactional: Boolean): Boolean =
     selfManagedCallLogExtra(sdkInt, transactional, true) != null
@@ -144,6 +156,7 @@ class InAppCallManager(private val context: Context) {
 
         return try {
             val telecomManager = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            if (usesTransactionalTelecom()) unregisterLegacyAccount(telecomManager)
             val capabilities = if (usesTransactionalTelecom()) {
                 PhoneAccount.CAPABILITY_SUPPORTS_TRANSACTIONAL_OPERATIONS
             } else {
@@ -161,11 +174,28 @@ class InAppCallManager(private val context: Context) {
                 })
             }
             telecomManager.registerPhoneAccount(builder.build())
-            Log.d(TAG, "PhoneAccount registered.")
+            Log.d(TAG, "PhoneAccount registered: transactional=${usesTransactionalTelecom()}")
             true
-        } catch (_: Exception) {
-            Log.w(TAG, "PhoneAccount registration unavailable.")
+        } catch (error: Exception) {
+            // Class and message only, digits masked; Telecom's message names
+            // the rule that failed and carries no credential.
+            Log.w(
+                TAG,
+                "PhoneAccount registration unavailable: transactional=${usesTransactionalTelecom()} " +
+                    "${error.javaClass.name}: ${error.message?.replace(Regex("\\d"), "#")}",
+            )
             false
+        }
+    }
+
+    // A phone updated from Android 36 to 36.1 keeps the self-managed account
+    // under the old handle. Best effort: nothing reads it on this path.
+    private fun unregisterLegacyAccount(telecomManager: TelecomManager) {
+        try {
+            telecomManager.unregisterPhoneAccount(
+                PhoneAccountHandle(ComponentName(context, CallkitConnectionService::class.java), ACCOUNT_ID),
+            )
+        } catch (_: Exception) {
         }
     }
 
@@ -213,16 +243,20 @@ class InAppCallManager(private val context: Context) {
 
     fun unregisterPhoneAccount() {
         val telecomManager = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-        val componentName = ComponentName(context, CallkitConnectionService::class.java)
-        val handle = PhoneAccountHandle(componentName, ACCOUNT_ID)
-
-        telecomManager.unregisterPhoneAccount(handle)
+        telecomManager.unregisterPhoneAccount(getPhoneAccountHandle())
         Log.d(TAG, "PhoneAccount unregistered.")
     }
 
     fun getPhoneAccountHandle(): PhoneAccountHandle {
         return PhoneAccountHandle(
-            ComponentName(context, CallkitConnectionService::class.java),
+            ComponentName(
+                context.packageName,
+                phoneAccountClassName(
+                    context.packageName,
+                    CallkitConnectionService::class.java.name,
+                    usesTransactionalTelecom(),
+                ),
+            ),
             ACCOUNT_ID
         )
     }

@@ -29,6 +29,14 @@ class TelecomHistoryTest {
     }
 
     @Test
+    fun transactionalHandleDoesNotNameTheConnectionService() {
+        val service = "com.hiennv.flutter_callkit_incoming.CallkitConnectionService"
+
+        assertEquals(service, phoneAccountClassName("com.example.app", service, transactional = false))
+        assertEquals("com.example.app", phoneAccountClassName("com.example.app", service, transactional = true))
+    }
+
+    @Test
     fun historyExtraStartsAtApi28() {
         assertFalse(supportsSelfManagedCallHistory(24))
         assertFalse(supportsSelfManagedCallHistory(26))
